@@ -541,10 +541,10 @@ All nodes are in the **video/long** category, except the two pickers, which are 
 
 | | |
 |---|---|
-| in | `latent` (fresh AV latent from the H3 encoder), `project`, `part`, `context_length` (39), `audio_feather_ticks` (8), `new_shot` (bool, optional) |
+| in | `latent` (fresh AV latent from the H3 encoder), `project`, `part`, `context_length` (39), `audio_feather_ticks` (8), `new_shot` (bool, optional), `keep_latent_mask` (bool, optional) |
 | out | `latent` (with frozen prefix + noise mask), `trim_frames` (39 for a continuation, 0 for part 1 / new shot) |
 
-For part 1, or when `new_shot` is on, it passes the latent through. Otherwise it loads `latents/part_{N-1}.safetensors` and applies `MiniMaxH3GeneratedAVMaskedContext`. It fails with a clear message if the previous part does not exist yet. Its cache key is the previous latent's modification time, so a re-rolled previous part is always picked up.
+For part 1, or when `new_shot` is on, it passes the latent through. Otherwise it loads `latents/part_{N-1}.safetensors` and applies `MiniMaxH3GeneratedAVMaskedContext`. It fails with a clear message if the previous part does not exist yet. `keep_latent_mask` is for a latent that already carries a denoise mask, such as one from the V2V node `H3V2VGranularFractionalDenoise` following a blockout video: the context still comes frozen from the previous part, and after it the incoming strengths stay. Without it everything after the context is generated at full strength and the blockout is lost (tested 2026-11-14: two V2V parts of one blockout joined without a jump, where a hard join and an AV Bridge both jumped). Its cache key is the previous latent's modification time, so a re-rolled previous part is always picked up.
 
 ### Long Video: Append Part (`H3LongVideoAppend`)
 

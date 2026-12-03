@@ -98,6 +98,11 @@ class H3LongVideoContinue:
                 "new_shot": ("BOOLEAN", {"default": False,
                                          "tooltip": "Start this part as a fresh shot (hard cut, e.g. a new location) "
                                                     "instead of continuing the previous part. It is still appended to the long video."}),
+                "keep_latent_mask": ("BOOLEAN", {"default": False,
+                                                 "tooltip": "For a latent that already has a denoise mask, e.g. from the V2V node "
+                                                            "(H3V2VGranularFractionalDenoise) following a blockout: the frozen context "
+                                                            "still comes from the previous part, and after it the incoming strengths stay "
+                                                            "(otherwise everything after the context is generated at full strength)."}),
             },
         }
 
@@ -108,7 +113,7 @@ class H3LongVideoContinue:
     DESCRIPTION = "Continue a long H3 video from the previous part's saved latent."
 
     @classmethod
-    def IS_CHANGED(cls, latent, project, part, context_length, audio_feather_ticks, new_shot=False):
+    def IS_CHANGED(cls, latent, project, part, context_length, audio_feather_ticks, new_shot=False, keep_latent_mask=False):
         if part <= 1 or new_shot:
             return "start"
         try:
@@ -117,7 +122,7 @@ class H3LongVideoContinue:
         except (OSError, ValueError):
             return float("nan")
 
-    def prepare(self, latent, project, part, context_length, audio_feather_ticks, new_shot=False):
+    def prepare(self, latent, project, part, context_length, audio_feather_ticks, new_shot=False, keep_latent_mask=False):
         if part <= 1 or new_shot:
             return (latent, 0)
         path = _latent_path(project, part - 1)
@@ -130,6 +135,16 @@ class H3LongVideoContinue:
         prev = {"samples": [data["video"], data["audio"]]}
         ctx = nodes.NODE_CLASS_MAPPINGS["MiniMaxH3GeneratedAVMaskedContext"]()
         out, trim = ctx.prepare(latent, prev, context_length, audio_feather_ticks)
+        if keep_latent_mask and latent.get("noise_mask") is not None:
+            import comfy.nested_tensor
+            # the context node sets 0 (frozen) over the context and 1 after it; multiplying keeps the context frozen
+            # and puts back the incoming strength everywhere else (a V2V latent at 0.9995 keeps following its source)
+            mine, theirs = list(out["noise_mask"].tensors), list(latent["noise_mask"].tensors)
+            if len(mine) != len(theirs) or any(tuple(a.shape) != tuple(b.shape) for a, b in zip(mine, theirs)):
+                raise ValueError("long video: keep_latent_mask needs a mask of the same shape as the latent (one per stream)")
+            out = dict(out)
+            out["noise_mask"] = comfy.nested_tensor.NestedTensor([a * b.to(a.device, a.dtype) for a, b in zip(mine, theirs)])
+            _LOG.info("long video: part %d keeps the incoming denoise mask after the context", part)
         _LOG.info("long video: part %d continues part %d (%s), %d frames frozen", part, part - 1, path, trim)
         return (out, trim)
 
