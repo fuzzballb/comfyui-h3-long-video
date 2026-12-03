@@ -504,6 +504,32 @@ What the gate caught in a 17-part run (30 renders: 4 automatic re-rolls, 12 at t
 - **Loudness flags that aren't speech**: an engine roar after the last word tripped the limit. Compare ebur128 per half second with Whisper's word times before re-rolling.
 - **Things floating in the car** (papers, loose objects): say "there are no loose objects in the car and nothing floats in the air".
 
+### Poses and movement of people
+
+Lessons from a 23-part story with two people in one room, with many close interactions (2026-12-03).
+
+**Positions**
+- A camera switch is fine; a sudden change of body position is not. Show every position change as movement (a bridge part: sitting down, turning around, lying down), and let a new shot start in the pose the last part ended in.
+- A new shot does not see the previous part. `<LASTFRAME:n>` in a prompt adds the last frame of video part n as a reference picture ("the same pose as in `<LASTFRAME:4>`, now seen from the side"). Compare the last and first frame at every join before upscaling.
+- In every prompt say where each person is relative to the furniture and the camera: "she sits on the long side of the bed, the lamp on her left".
+- Name what is behind a person. A headboard that is only mentioned gets drawn, even when the camera looks the other way. One reference picture per camera direction keeps the room right.
+- With two or more people, use a single front view and a face crop per person. A 4-view character sheet put extra copies of the person in the scene. Say "exactly two people".
+
+**Limbs**
+- Say where legs and arms go when two people are close: "his legs together, her knees on both sides of his". Otherwise a leg ends up between, or goes through, the other's legs.
+- Check these moments at 3-6 frames per second; a 1 fps contact sheet misses a leg passing through.
+- For a first-person view, describe the hands: which side, thumbs on top, forearms from the bottom corners of the frame.
+
+**Speed**
+- Long prompts and reference pictures slow movement down; the turbo LoRA does not. On one shot and seed a long prompt with references gave 0.73 cycles/s, a short prompt 0.95, and no references 1.17 (but the identity drifts).
+- Fastest way that keeps the identity: open with a short-prompt shot, then continue it with a short prompt and a movement LoRA: 2.0 cycles/s with references, 2.5 without. `NOREFS = {parts}` drops the pictures in continuation parts; the frozen frames keep the look.
+- Say what moves and what stays: "only his arms move, his shoulders stay still", plus a rate ("three times per second"). Otherwise both bodies sway together.
+- `story_kit/movement_speed.py [--axis x|y] part_003.mkv ...` measures the repetition rate with optical flow.
+
+**LoRAs for body movement**
+- A LoRA made for one body can change another: use it at 0.3-0.4, or not at all, in parts where that body is not the subject. `UPSCALE_LORAS` can be a dict `{video part: [...]}` for the same reason.
+- A movement LoRA at 1.0 can also change the light; 0.8 plus a line about the light kept it.
+
 ### Dialogue with your own voices
 
 H3 makes the speech together with the picture. With quoted lines in the prompt it usually gets the words right, but sometimes it mumbles or produces gibberish, and it chooses its own voices. The story kit handles both:

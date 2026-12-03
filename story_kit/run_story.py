@@ -21,12 +21,15 @@ The story file is plain Python; see stories/dhl_enduro.py and stories/doorstep_d
     STORY           optional list: video part n = story part STORY[n-1] (to drop story parts without renumbering)
     WIDTH, HEIGHT, SECONDS, TURBO   optional (defaults 1280, 704, 10.0, True)
     UNET            optional diffusion model for generation (e.g. the model a person LoRA was trained on)
-    UPSCALE_LORAS   optional [(lora file, strength)] used by `upscale ... <story.py>` (a person LoRA keeps the face at sigma 0.63)
+    UPSCALE_LORAS   optional [(lora file, strength)] used by `upscale ... <story.py>` (a person LoRA keeps the face at sigma 0.63),
+                    or {video part: [(lora file, strength)]} to use LoRAs only in those parts' upscale
     VOICES          {speaker: (voice, pronoun)} for dialogue, e.g. {'Sam': ('my_voice.wav', 'his')}; voice = a voice sample
                     in ComfyUI/input ('h3' mode; None = H3's own voice, no sample) or a TTS Audio Suite voice ('tts' mode)
 
 Checks: `gen` lints the prompts first (see lint()), then renders one part at a time and re-rolls a part (new
-seed, up to CHECK_TRIES=3 takes) when it has a hard cut (frame jump > CHECK_CUT=30, see check_cuts.py), when Whisper's
+seed, up to CHECK_TRIES=3 takes) when a part whose prompt says "no close-ups" has a face taller than CHECK_CLOSEUP=0.5 of the
+frame (YuNet, 2 fps; catches slow dissolves into a face-crop reference that the cut check misses; a story can set
+CLOSEUP_MAX = {part: limit} for POV parts), when it has a hard cut (frame jump > CHECK_CUT=30, see check_cuts.py), when Whisper's
 transcript of a dialogue part matches the script less than CHECK_MIN=0.8, or when Whisper is sure (no_speech_prob <
 CHECK_NSP=0.5, 2+ words) that someone speaks in a part without lines (CHECK_SILENT=0 turns that off, e.g. for songs).
 Run it with ComfyUI's venv Python (openai-whisper). Everything a person says must be a line with its exact words:
@@ -51,6 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from check_cuts import describe, find_cuts
 COMFY = os.environ.get('COMFY', 'http://127.0.0.1:8188')
+PREVIEW = os.environ.get('PREVIEW', '0') == '1'   # PREVIEW=1: fast pi-H3 2-step draft at 480p (use its own project name)
 CHECK = False
 FPS, CONTEXT = 24, 39
 LEAD, GAP = 0.5, 0.35          # 'tts' mode: silence before the first line / between lines (s)
@@ -185,12 +189,36 @@ def build(st, project, part, video_part, seed=None, timing=None):
             refs[f'reference_images.reference_image_{n - 1}'] = [nid, 0]
             prompt = prompt.replace(tok, f'Picture {n}')
             n += 1
+    # NOREFS (optional): continuation parts without reference images (they slow movement down; the last frames keep the look)
+    if part in st.get('NOREFS', ()) and not new and video_part != 1:
+        for k in [k for k in refs if k.startswith('reference_images.')]:
+            q.pop(refs.pop(k)[0], None)
+    # <LASTFRAME:n>: the last frame of video part n as a reference image (same pose in a new camera angle)
+    for num in re.findall(r'<LASTFRAME:(\d+)>', prompt):
+        seg = os.path.expanduser(f'~/ComfyUI/output/long_video/{project}/segments/part_{int(num):03d}.mkv')
+        png = os.path.join(tempfile.gettempdir(), f'{project}_last_{int(num):03d}.png')
+        if os.path.isfile(seg):
+            import subprocess
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-sseof', '-0.3', '-i', seg, '-update', '1', png], check=True)
+            upload(png, os.path.basename(png))
+        q['60'] = {'class_type': 'LoadImage', 'inputs': {'image': os.path.basename(png)}}
+        refs[f'reference_images.reference_image_{n - 1}'] = ['60', 0]
+        prompt = prompt.replace(f'<LASTFRAME:{num}>', f'Picture {n}')
+        n += 1
     prev = ['73', 0]                                       # extra LoRAs go after the turbo switch
     for i, (name, strength) in enumerate(loras):
         q[str(90 + i)] = {'class_type': 'LoraLoaderModelOnly', 'inputs': {'lora_name': name, 'strength_model': strength, 'model': prev}}
         prev = [str(90 + i), 0]
-    q['9']['inputs']['model'] = prev
     q['70']['inputs']['value'] = st.get('TURBO', True)    # turbo LoRA + 8 steps
+    if PREVIEW:
+        # pi-H3 2-step preview (non-DWD adapter: its latents can be continued), no turbo LoRA, short side 480
+        q['70']['inputs']['value'] = False
+        q['95'] = {'class_type': 'Load LakonLab Adapter', 'inputs': {'model': prev, 'adapter_name': 'pi_h3_2step_adapter.safetensors', 'adapter_strength': 1.0}}
+        q['96'] = {'class_type': 'MiniMaxH3SigmaShift', 'inputs': {'shift_video': 12, 'shift_audio': 3, 'model': ['95', 0]}}
+        prev = ['96', 0]
+        q['42']['inputs']['sampler_name'] = 'euler'
+        q['43'] = {'class_type': 'pi-Flow Scheduler', 'inputs': {'model': ['10', 0], 'steps': 2, 'min_raw_t': 0.0, 'max_raw_t': 0.93, 'final_step_size_scale': 0.6}}
+    q['9']['inputs']['model'] = prev
     q['77']['inputs']['value'] = False                     # SLA attention off (it warps straight lines)
     new_shot = bool(new or video_part == 1)
     q['79']['inputs']['value'] = new_shot
@@ -237,7 +265,11 @@ def build(st, project, part, video_part, seed=None, timing=None):
     q['22']['inputs']['value'] = prompt
     q['30']['inputs']['value'] = project
     q['31']['inputs']['value'] = video_part
-    refs.update(width=st.get('WIDTH', 1280), height=st.get('HEIGHT', 704))
+    w, h = st.get('WIDTH', 1280), st.get('HEIGHT', 704)
+    if PREVIEW:
+        s = 480 / min(w, h)
+        w, h = round(w * s / 32) * 32, round(h * s / 32) * 32
+    refs.update(width=w, height=h)
     q['20']['inputs']['value'] = float(st.get('SECONDS', 10.0))
     q['40']['inputs']['noise_seed'] = seed or random.randrange(2 ** 48)
     return q
@@ -360,6 +392,32 @@ def cuts_in(project, video_part):
         return find_cuts(f, float(os.environ.get('CHECK_CUT', 30)))
 
 
+def biggest_face(project, video_part):
+    """Largest face height / frame height over the part (2 fps, YuNet), with its time; (0, None) if no face or no cv2.
+    Catches slow dissolves into a face close-up (H3 copying a tight face-crop reference), which the cut check misses."""
+    try:
+        import cv2
+    except ImportError:
+        return 0.0, None
+    model = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), 'models', 'detection', 'face_detection_yunet_2023mar.onnx')
+    if not os.path.exists(model):
+        return 0.0, None
+    with tempfile.TemporaryDirectory() as tmp:
+        f = os.path.join(tmp, 'part.mkv')
+        open(f, 'wb').write(fetch(f'part_{video_part:03d}.mkv', f'long_video/{project}/segments'))
+        ffmpeg('-i', f, '-vf', 'fps=2,scale=640:-2', os.path.join(tmp, 'f_%04d.png'))
+        best, when = 0.0, None
+        for name in sorted(n for n in os.listdir(tmp) if n.startswith('f_')):
+            img = cv2.imread(os.path.join(tmp, name))
+            h, w = img.shape[:2]
+            det = cv2.FaceDetectorYN.create(model, '', (w, h), 0.7)
+            _, faces = det.detect(img)
+            for face in (faces if faces is not None else []):
+                if face[3] / h > best:
+                    best, when = face[3] / h, (int(name[2:6]) - 1) / 2
+        return best, when
+
+
 def parse(st, specs):
     order = st.get('STORY') or sorted(st['PARTS'])
     if not specs:
@@ -385,14 +443,16 @@ def main(argv):
     if cmd == 'upscale':
         project, first, last = argv[1], int(argv[2]), int(argv[3])
         base = json.load(open(os.path.join(HERE, 'templates', 'upscale_api.json')))
-        prev = ['7', 0]
-        for i, (name, strength) in enumerate(runpy.run_path(argv[4]).get('UPSCALE_LORAS', []) if len(argv) > 4 else []):
-            base[str(90 + i)] = {'class_type': 'LoraLoaderModelOnly', 'inputs': {'lora_name': name, 'strength_model': strength, 'model': prev}}
-            prev = [str(90 + i), 0]
-        base['10']['inputs']['model'] = prev
+        # UPSCALE_LORAS: a list (every part) or a dict {video part: list} (only those parts)
+        ul = runpy.run_path(argv[4]).get('UPSCALE_LORAS', []) if len(argv) > 4 else []
         ids = []
         for p in range(first, last + 1):
             q = json.loads(json.dumps(base))
+            prev = ['7', 0]
+            for i, (name, strength) in enumerate(ul.get(p, []) if isinstance(ul, dict) else ul):
+                q[str(90 + i)] = {'class_type': 'LoraLoaderModelOnly', 'inputs': {'lora_name': name, 'strength_model': strength, 'model': prev}}
+                prev = [str(90 + i), 0]
+            q['10']['inputs']['model'] = prev
             q['500']['inputs']['value'] = project
             q['501']['inputs']['value'] = p
             ids.append(post(q))
@@ -437,6 +497,13 @@ def main(argv):
                 wait(post(build(st, project, s, v, timing=load_timing(project, v) if has_lines(st, s) else None)))
                 cuts = cuts_in(project, v)
                 msg, ok = describe(cuts), not cuts
+                # face taller than this share of the frame = close-up; a story can raise it per part (CLOSEUP_MAX = {part: 0.9})
+                limit = st.get('CLOSEUP_MAX', {}).get(s, float(os.environ.get('CHECK_CLOSEUP', 0.5)))
+                if limit < 1 and 'no close-ups' in st['PARTS'][s][3]:
+                    face, when = biggest_face(project, v)
+                    if face > limit:
+                        msg += f', face close-up {face:.0%} of the frame at {when:.1f}s'
+                        ok = False
                 if has_lines(st, s):
                     score, heard = speech_match(project, v, st['PARTS'][s][4])
                     msg += f', speech match {score:.2f}  heard: {heard}'
